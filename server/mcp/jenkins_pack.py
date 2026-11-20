@@ -1,32 +1,44 @@
 # -*- coding: utf-8 -*-
 """
-C7 PublicServer 打包触发器（本地 CLI / Skill 共用入口）。
+C7 Jenkins 部署触发器（本地 CLI / Skill 共用入口）——统一入口 c7-deploy-guy。
 
-把原 Web 节点 jenkinsDeployExecutor 里的「打包」能力抽成可在 Windows 本地
-直接发起的脚本，摆脱前后端依赖。
+把原 Web 节点 jenkinsDeployExecutor 的能力抽成可在 Windows 本地直接发起的脚本，
+摆脱前后端依赖。支持两类 Job：
+
+  A) PublicServer 打包（外部/idc）：一次调用只打包，默认不触发海豹。
+     mainline  -> Mainline_PublicServer_C7Deploy
+     preonline -> Preonline_PublicServer_C7Deploy
+     online    -> Online_PublicServer_C7Deploy
+
+  B) 内部部署（--local）：一次调用完成「打包+部署」，直接把版本更新到内部服务器。
+     mainline  -> Deploy_Local_Mainline         / Deploy_Local_Machine_Cross
+     preonline -> Deploy_Local_Preonline        / Deploy_Local_Machine_Cross_Preonline
+     online    -> Deploy_Local_Online           / Deploy_Local_Machine_Cross_Online
+     （cross = True 表示跨服组部署）
 
 设计要点：
   1. 零第三方依赖：本地 Python 3.13 未安装 requests，这里用标准库 urllib
      发起 buildWithParameters，并显式禁用系统代理（内网 Jenkins 直连）。
   2. 复用：JENKINS_AUTH / Job 映射 / KIM_NOTIFICATION_TAG 生成逻辑全部来自
      Implement.hotfixImpl.jenkins_config，与 Web 节点同源，不重复定义。
-  3. 仅负责「打包」(pack) 这一种操作；热更(hotfix) 仍走原 Web 流程。
-
-分支与 Job 映射（buildWithParameters 地址 = JENKINS_URL/job/<job>/buildWithParameters）：
-  mainline  -> Mainline_PublicServer_C7Deploy
-  preonline -> Preonline_PublicServer_C7Deploy
-  online    -> Online_PublicServer_C7Deploy
+  3. 热更(hotfix) 不在本脚本范围；海豹操作(停服/开服/更新代码等)走 seal_ops.py。
 
 CLI 用法示例：
+  # 外部打包
   python jenkins_pack.py --branch mainline                       # 主干包 CL=2333201
-  python jenkins_pack.py --branch mainline --version 2333201     # 同上（显式版本）
-  python jenkins_pack.py --branch mainline --latest              # 主干最新包(CL 留空)
-  python jenkins_pack.py --branch preonline --version 2333201
-  python jenkins_pack.py --branch online --version 2333201
+  python jenkins_pack.py --branch mainline --version 2333201     # 显式版本
+  python jenkins_pack.py --branch mainline --latest              # 最新包(CL 留空)
   python jenkins_pack.py --branch mainline --trigger-seal        # 例外：勾选触发海豹
-  python jenkins_pack.py --branch mainline --dry-run             # 只打印请求，不真正触发
+  # 内部部署（一步，打包+部署）
+  python jenkins_pack.py --local --branch mainline --server c7_dev --version 2333201
+  python jenkins_pack.py --local --branch mainline --server c7_dev --latest
+  python jenkins_pack.py --local --branch online --server c7_qa6 --cross --version 2333201
+  python jenkins_pack.py --local --branch mainline --server c7_dev --dry-run
 
-未指定 --version 且未指定 --latest 时，默认使用 2333201（用户约定：说「打一个主干包」即此版本）。
+版本约定：
+  - 外部打包：未指定 --version 且未指定 --latest 时默认 2333201（说"打一个主干包"即此版本）。
+  - 内部部署：--latest 表示 CL 留空（部署最新）；--version 指定版本；两者都不给时报错，
+    因为内部部署"最新"与"指定版本"是两种不同意图，不静默默认。
 """
 
 import argparse
@@ -47,6 +59,8 @@ from Implement.hotfixImpl.jenkins_config import (  # noqa: E402
     JENKINS_AUTH,
     PUBLIC_SERVER_JENKINS_URL,
     PUBLIC_SERVER_PACK_JOB,
+    LOCAL_DEPLOY_JOB,
+    INTERNAL_CROSS_GROUPS,
     DEFAULT_PACK_CHANGELIST_ID,
     LATEST_VERSION_TOKEN,
     build_kim_notification_tag,
@@ -104,6 +118,81 @@ def build_request(branch, version=None, latest=False, trigger_seal=False):
         "params": params,
         "tag": tag,
         "trigger_seal": trigger_seal,
+    }
+
+
+def build_local_request(branch, server, version=None, latest=False, cross=None,
+                        with_server_appendix=False, clean_all_db_data=False,
+                        build_type="full"):
+    """
+    构造一次「内部部署」请求信息（纯函数，不发网络请求）。
+
+    内部部署 Job 一次调用完成「打包+部署」，直接把指定版本更新到内部服务器，
+    没有 trigger_seal 参数。参数集对齐 Web 节点 jenkinsDeployExecutor 的 pack/dev 分支。
+
+    Args:
+        branch: mainline / preonline / online
+        server: 目标服务器 namespace 或跨服组名（必填）
+        version: ChangelistID 版本号；None 表示走默认逻辑
+        latest: True -> ChangelistID 留空（部署最新），tag 版本段用 latest
+        cross: True/False；None 时按 server 是否在 INTERNAL_CROSS_GROUPS 自动判定
+        with_server_appendix / clean_all_db_data / build_type: 与 Web 节点一致的布尔/枚举参数
+
+    Returns:
+        dict: branch/server/job_name/job_url/trigger_url/params/tag/cross
+    """
+    branch = (branch or "").strip().lower()
+    server = (server or "").strip()
+    if not server:
+        raise ValueError("内部部署必须指定 --server（目标服务器/跨服组）")
+    if branch not in PUBLIC_SERVER_PACK_JOB:
+        raise ValueError(
+            f"未知分支 {branch!r}，可选：{', '.join(PUBLIC_SERVER_PACK_JOB)}"
+        )
+
+    # 跨服判定：显式 --cross 优先，否则按目标是否在跨服集合自动判定
+    if cross is None:
+        cross = server in INTERNAL_CROSS_GROUPS
+    cross = bool(cross)
+
+    if latest:
+        changelist_id = ""
+        tag_version = LATEST_VERSION_TOKEN
+    elif version not in (None, ""):
+        changelist_id = str(version).strip()
+        tag_version = changelist_id
+    else:
+        # 内部部署不静默默认版本：最新与指定是两种不同意图
+        raise ValueError("内部部署请显式指定 --version <ChangelistID> 或 --latest（部署最新）")
+
+    tag = build_kim_notification_tag(branch, tag_version)
+
+    # 内部 pack/dev Job 参数集（对齐 jenkinsDeployExecutor pack 分支，去掉 trigger_seal）
+    params = {
+        "ChangelistID": changelist_id,
+        "SERVER_DEPLOY_NAMESPACE": server,
+        "with_server_appendix": "true" if with_server_appendix else "false",
+        "CLEAN_ALL_DB_DATA": "true" if clean_all_db_data else "false",
+        "SERVER_BUILD_TYPE": build_type or "full",
+        "KIM_NOTIFICATION_TAG": tag,
+    }
+
+    job_name = LOCAL_DEPLOY_JOB[(branch, cross)]
+    job_url = f"{PUBLIC_SERVER_JENKINS_URL}/job/{job_name}/"
+    trigger_url = f"{job_url}buildWithParameters"
+
+    return {
+        "mode": "local",
+        "branch": branch,
+        "server": server,
+        "cross": cross,
+        "version": tag_version,
+        "changelist_id": changelist_id,
+        "job_name": job_name,
+        "job_url": job_url,
+        "trigger_url": trigger_url,
+        "params": params,
+        "tag": tag,
     }
 
 
@@ -172,7 +261,7 @@ def trigger(req, timeout=15):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="触发 C7 PublicServer 打包 Job")
+    parser = argparse.ArgumentParser(description="触发 C7 Jenkins 打包/内部部署 Job")
     parser.add_argument(
         "--branch", required=True, choices=sorted(PUBLIC_SERVER_PACK_JOB),
         help="分支：mainline(主干) / preonline / online",
@@ -180,11 +269,35 @@ def main(argv=None):
     parser.add_argument("--version", default=None, help="ChangelistID 版本号，如 2333201")
     parser.add_argument(
         "--latest", action="store_true",
-        help="打最新包：ChangelistID 留空，KIM_NOTIFICATION_TAG 版本段用 latest",
+        help="ChangelistID 留空，KIM_NOTIFICATION_TAG 版本段用 latest（外部=最新包；内部=部署最新）",
     )
     parser.add_argument(
         "--trigger-seal", action="store_true",
-        help="触发海豹（默认不勾选，即 trigger_seal=false）",
+        help="[仅外部打包] 触发海豹（默认不勾选，即 trigger_seal=false）",
+    )
+    parser.add_argument(
+        "--local", action="store_true",
+        help="内部部署模式：一次调用完成「打包+部署」（Deploy_Local_*，无 trigger_seal）",
+    )
+    parser.add_argument(
+        "--server", default=None,
+        help="[仅 --local] 目标服务器 namespace 或跨服组名，如 c7_dev / c7_qa6",
+    )
+    parser.add_argument(
+        "--cross", action="store_true", default=None,
+        help="[仅 --local] 跨服组部署；不给则按 --server 是否属已知跨服组自动判定",
+    )
+    parser.add_argument(
+        "--with-server-appendix", action="store_true",
+        help="[仅 --local] with_server_appendix=true（默认 false）",
+    )
+    parser.add_argument(
+        "--clean-all-db-data", action="store_true",
+        help="[仅 --local] CLEAN_ALL_DB_DATA=true（默认 false）",
+    )
+    parser.add_argument(
+        "--build-type", default="full", choices=["full", "script", "lua"],
+        help="[仅 --local] SERVER_BUILD_TYPE，默认 full",
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -193,12 +306,30 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="以 JSON 输出结果")
     args = parser.parse_args(argv)
 
-    req = build_request(
-        branch=args.branch,
-        version=args.version,
-        latest=args.latest,
-        trigger_seal=args.trigger_seal,
-    )
+    try:
+        if args.local:
+            req = build_local_request(
+                branch=args.branch,
+                server=args.server,
+                version=args.version,
+                latest=args.latest,
+                cross=True if args.cross else (False if args.cross is False else None),
+                with_server_appendix=args.with_server_appendix,
+                clean_all_db_data=args.clean_all_db_data,
+                build_type=args.build_type,
+            )
+        else:
+            if args.server or args.cross:
+                raise ValueError("--server/--cross 仅用于 --local 内部部署模式")
+            req = build_request(
+                branch=args.branch,
+                version=args.version,
+                latest=args.latest,
+                trigger_seal=args.trigger_seal,
+            )
+    except ValueError as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        return 2
 
     if args.dry_run:
         out = {"dry_run": True, **req}
@@ -206,10 +337,14 @@ def main(argv=None):
             print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
             print("[DRY-RUN] 不会真正触发 Jenkins")
+            print(f"  模式        : {'内部部署(打包+部署)' if req.get('mode')=='local' else '外部打包'}")
             print(f"  分支        : {req['branch']}")
             print(f"  Job         : {req['job_name']}")
+            if req.get("mode") == "local":
+                print(f"  目标        : {req['server']}（{'跨服' if req['cross'] else '普通'}）")
             print(f"  ChangelistID: '{req['changelist_id']}'")
-            print(f"  trigger_seal: {req['params']['trigger_seal']}")
+            if "trigger_seal" in req["params"]:
+                print(f"  trigger_seal: {req['params']['trigger_seal']}")
             print(f"  TAG         : {req['tag']}")
             print(f"  POST        : {req['trigger_url']}")
             print(f"  params      : {json.dumps(req['params'], ensure_ascii=False)}")
@@ -220,7 +355,8 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         if result["success"]:
-            print(f"[OK] 已触发打包：{result['job']}")
+            label = "内部部署" if req.get("mode") == "local" else "打包"
+            print(f"[OK] 已触发{label}：{result['job']}")
             print(f"  版本/标签 : {req['version']} / {result['tag']}")
             print(f"  构建编号  : {result['build_number']}")
             print(f"  任务页面  : {result['job_url']}")

@@ -38,6 +38,29 @@ PUBLIC_SERVER_PACK_JOB = {
     "online":    "Online_PublicServer_C7Deploy",
 }
 
+# ── 内部部署任务（Deploy_Local_*，一次调用完成「打包+部署」）───────────────
+# 与 PublicServer 打包的区别：内部 Job 直接把指定版本更新到内部服务器，
+# 没有 trigger_seal 参数（不存在"先打包再海豹"两步）。
+# key = (branch, cross)；cross=True 表示跨服组部署。
+LOCAL_DEPLOY_JOB = {
+    ("mainline",  False): "Deploy_Local_Mainline",
+    ("mainline",  True):  "Deploy_Local_Machine_Cross",
+    ("preonline", False): "Deploy_Local_Preonline",
+    ("preonline", True):  "Deploy_Local_Machine_Cross_Preonline",
+    ("online",    False): "Deploy_Local_Online",
+    ("online",    True):  "Deploy_Local_Machine_Cross_Online",
+}
+
+# 内部跨服组：这些组/服务器部署时走 cross Job。
+# 用户约定 c7_dev_cross_weekly（周版本跨服）与 c7_qa6（QA6跨服）为内部跨服部署。
+INTERNAL_CROSS_GROUPS = {
+    "c7_dev_cross_weekly", "c7_qa6",
+    # 组内成员也视为跨服（按成员 namespace 直接指定时同样走 cross Job）
+    "c7_dev_cross_weekly2", "c7_dev_cross_weekly3",
+    "c7_weekly_cross_18001", "c7_weekly_cross_18002", "c7_weekly_cross_19001",
+    "c7_qa6_cross",
+}
+
 # 主干包默认版本号；"最新包"表示版本字段留空
 DEFAULT_PACK_CHANGELIST_ID = "2333201"
 LATEST_VERSION_TOKEN = "latest"
