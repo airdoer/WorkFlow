@@ -26,12 +26,30 @@
         "tree_id": null,
         "isCrossServer": false
     },
+    "c7_dev_cross_weekly3": {
+        "namespace": "c7_dev_cross_weekly3",
+        "name": "内部周版本三区",
+        "env": "staging",
+        "zone_id": 144,
+        "server_id": 11003,
+        "tree_id": null,
+        "isCrossServer": false
+    },
     "c7_weekly_cross_18001": {
         "namespace": "c7_weekly_cross_18001",
         "name": "内部周版本跨服18001",
         "env": "staging",
         "zone_id": 144,
         "server_id": 18001,
+        "tree_id": null,
+        "isCrossServer": true
+    },
+    "c7_weekly_cross_18002": {
+        "namespace": "c7_weekly_cross_18002",
+        "name": "内部周版本跨服18002",
+        "env": "staging",
+        "zone_id": 144,
+        "server_id": 18002,
         "tree_id": null,
         "isCrossServer": true
     },

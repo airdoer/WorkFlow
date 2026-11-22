@@ -1,6 +1,6 @@
 {
     "c7_dev_cross_weekly": {
-        "namespaces": ["c7_dev_cross_weekly", "c7_dev_cross_weekly2", "c7_weekly_cross_18001", "c7_weekly_cross_19001"],
+        "namespaces": ["c7_dev_cross_weekly", "c7_dev_cross_weekly2", "c7_dev_cross_weekly3", "c7_weekly_cross_18001", "c7_weekly_cross_18002", "c7_weekly_cross_19001"],
         "name": "周版本跨服",
         "tree_id": null
     },
