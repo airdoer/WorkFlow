@@ -20,11 +20,15 @@ C7 海豹（Seal / SOPS）操作本地触发器 —— 供 Skill / CLI 直接调
 目标解析：
   - 单台：c7Server.json 的 namespace（key），需有 tree_id
   - 分组：c7ServerTags.json 的组名（key），有 tree_id 直接用，否则展开成员
+  - 字段反查：namespace/组名都未命中时，按条目内部字段精确匹配（server_id /
+    中文名），唯一命中即采用该条目；多命中报歧义并列出候选
   - 环境判定（prod/test）：分组取 tag.seal_env，单台取 c7Server.json 的 seal_env
 
 CLI 示例：
   python seal_ops.py --server online --operation 停服 --dry-run
   python seal_ops.py --server c7_online_1101 --operation 开服 --dry-run
+  python seal_ops.py --server 50068 --operation 停服 --dry-run      # 按 server_id 反查 → c7_video
+  python seal_ops.py --server 视频制作服 --operation 开服 --dry-run  # 按中文名精确反查
   python seal_ops.py --server c7_qa6 --operation 更新代码 --arg source_file=x.tar.gz --arg mode=full --dry-run
   python seal_ops.py --server preview --operation 修改环境变量 --arg mode_type=add --arg key=GAME_MODE --arg value=1 --arg value_type=int --dry-run
 
@@ -109,8 +113,15 @@ def list_servers(keyword=None):
     servers, tags = _load_data()
     kw = (keyword or "").strip().lower()
     out = {"groups": [], "servers": []}
+
+    def _hit(info):
+        if not kw:
+            return True
+        fields = [name, str(info.get('name', '')), str(info.get('server_id', ''))]
+        return any(kw in f.lower() for f in fields)
+
     for name, info in tags.items():
-        if kw and kw not in name.lower() and kw not in str(info.get('name', '')).lower():
+        if not _hit(info):
             continue
         out["groups"].append({
             "key": name, "name": info.get('name', ''),
@@ -118,35 +129,74 @@ def list_servers(keyword=None):
             "members": len(info.get('namespaces', [])),
         })
     for name, info in servers.items():
-        if kw and kw not in name.lower() and kw not in str(info.get('name', '')).lower():
+        if not _hit(info):
             continue
         out["servers"].append({
             "key": name, "name": info.get('name', ''),
             "seal_env": info.get('seal_env'), "tree_id": info.get('tree_id'),
-            "env": info.get('env'),
+            "env": info.get('env'), "server_id": info.get('server_id'),
         })
     return out
+
+
+def _match_by_field(name, servers, tags):
+    """
+    按条目内部字段精确匹配目标（server_id / 中文名）。
+    返回 [(kind, key, info, field)]；kind ∈ {"server", "group"}。
+    """
+    hits = []
+    for kind, book in (("server", servers), ("group", tags)):
+        for key, info in book.items():
+            matched_field = None
+            if info.get('server_id') is not None and str(info['server_id']) == name:
+                matched_field = 'server_id'
+            if matched_field is None and name == str(info.get('name', '')):
+                matched_field = 'name'
+            if matched_field:
+                hits.append((kind, key, info, matched_field))
+    return hits
 
 
 def resolve_server(server):
     """
     解析目标为 (target_envs, host_ids, env, kind, display)。
-    server 可为：分组 key / 单台 namespace / 逗号分隔的多台。
+    server 可为：分组 key / 单台 namespace / 中文名 / server_id /
+    逗号分隔的多台。
+    返回的 target_envs 为「解析后的规范化 key 列表」。
     """
     servers, tags = _load_data()
     raw = [s.strip() for s in server.split(',') if s.strip()]
     if not raw:
         raise SealOpsError("server 不能为空")
 
-    kinds, envs = [], []
+    kinds, envs, resolved, display = [], [], [], []
     for name in raw:
         if name in tags:
             kinds.append("group")
             envs.append(tags[name].get('seal_env'))
+            resolved.append(name)
+            display.append(f"{name}({tags[name].get('name','')})")
         elif name in servers:
             kinds.append("server")
             envs.append(servers[name].get('seal_env'))
+            resolved.append(name)
+            display.append(f"{name}({servers[name].get('name','')})")
         else:
+            # 字段反查：server_id / zone_id / tree_id / 中文名 精确匹配
+            field_hits = _match_by_field(name, servers, tags)
+            if len(field_hits) == 1:
+                kind, key, info, field = field_hits[0]
+                kinds.append(kind)
+                envs.append(info.get('seal_env'))
+                resolved.append(key)
+                display.append(f"{name}[{field}]→{key}({info.get('name','')})")
+                continue
+            if len(field_hits) > 1:
+                hint = "；命中多条：" + "、".join(
+                    f"{kind}:{key}[{field}]" for kind, key, _, field in field_hits[:10]
+                )
+                raise SealOpsError(f"'{name}' 按字段匹配到多个目标，请用 namespace/组名精确指定{hint}")
+
             # 尝试中文名/包含匹配，给出候选
             candidates = []
             for k, info in tags.items():
@@ -157,7 +207,7 @@ def resolve_server(server):
                     candidates.append(f"服:{k}({info.get('name','')})")
             hint = "；候选：" + "、".join(candidates[:10]) if candidates else ""
             raise SealOpsError(
-                f"服务器/分组 '{name}' 不存在（请传 c7Server.json 的 namespace 或 c7ServerTags.json 的组名）{hint}"
+                f"服务器/分组 '{name}' 不存在（可传 namespace、组名、中文名或 server_id）{hint}"
             )
 
     # 环境一致性
@@ -167,18 +217,14 @@ def resolve_server(server):
     env = next(iter(env_set)) if env_set else None
 
     try:
-        host_ids = _client().resolve_host_ids(raw)
+        host_ids = _client().resolve_host_ids(resolved)
     except ValueError as exc:
         raise SealOpsError(str(exc))
 
     kind = "group" if all(k == 'group' for k in kinds) else (
         "server" if all(k == 'server' for k in kinds) else "mixed"
     )
-    display = []
-    for name in raw:
-        info = tags.get(name) or servers.get(name)
-        display.append(f"{name}({info.get('name','')})" if info else name)
-    return raw, host_ids, env, kind, "、".join(display)
+    return resolved, host_ids, env, kind, "、".join(display)
 
 
 def resolve_operation(operation, env):
@@ -399,7 +445,7 @@ def _parse_args_kv(pairs):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="触发 C7 海豹（SOPS）操作")
     parser.add_argument("--server", default=None,
-                        help="目标：单台 namespace 或分组 key（c7Server.json / c7ServerTags.json），逗号分隔可多台")
+                        help="目标：单台 namespace、分组 key、中文名或 server_id（c7Server.json / c7ServerTags.json），逗号分隔可多台")
     parser.add_argument("--operation", default=None,
                         help="操作：中文别名（停服/开服/清库/开关外网/更新代码/修改环境变量/热更）或 JSON key")
     parser.add_argument("--arg", action="append", dest="args", default=[],
