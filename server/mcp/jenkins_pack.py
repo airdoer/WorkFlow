@@ -45,6 +45,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -67,7 +68,15 @@ from Implement.hotfixImpl.jenkins_config import (  # noqa: E402
 )
 
 # 显式禁用代理：内网 Jenkins 域名不应被系统 HTTP_PROXY 拐到错误出口
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# 同时禁用自动重定向：openresty 网关的 Set-Cookie 重定向会让 urllib 跳到无法解析的地址
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirect()
+)
 
 
 def build_request(branch, version=None, latest=False, trigger_seal=False):
@@ -202,6 +211,199 @@ def _basic_auth_header():
     return "Basic " + base64.b64encode(raw).decode("ascii")
 
 
+# ── 状态查询（build step 编排的地基）────────────────────────────────────────
+
+# Jenkins result 原值 -> 归一化状态。building=True 时统一返回 BUILDING。
+# result=None 且 building=False 多见于刚入队/异常，归为 QUEUED。
+_STATUS_NORMALIZE = {
+    "SUCCESS": "SUCCESS",
+    "FAILURE": "FAILURE",
+    "UNSTABLE": "UNSTABLE",
+    "ABORTED": "ABORTED",
+    "NOT_BUILT": "NOT_BUILT",
+}
+
+
+def _api_get(path, timeout=15, retries=2):
+    """GET Jenkins API，返回 (http_status, text)。DNS/代理/超时统一转为 (None, 错误串)。"""
+    url = f"{PUBLIC_SERVER_JENKINS_URL}{path}"
+    request = urllib.request.Request(url)
+    request.add_header("Authorization", _basic_auth_header())
+    last_err = ""
+    for attempt in range(retries + 1):
+        try:
+            response = _NO_PROXY_OPENER.open(request, timeout=timeout)
+            text = response.read().decode("utf-8", errors="replace")
+            status = response.status
+            response.close()
+            return status, text
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:300] if exc.fp else ""
+            return exc.code, body
+        except Exception as exc:  # noqa: BLE001 - 网络抖动（如 DNS 瞬时失败）重试
+            last_err = str(exc)
+    return None, last_err
+
+
+def _api_get_json(path, timeout=15):
+    status, text = _api_get(path, timeout)
+    if status != 200:
+        return None, status, text
+    try:
+        return json.loads(text), status, ""
+    except json.JSONDecodeError as exc:
+        return None, status, f"JSON 解析失败: {exc}"
+
+
+def _extract_build(build, job_name, with_package=False, timeout=15):
+    """把 Jenkins build API 的 JSON 归一化成统一的 status 结构。"""
+    parameters = {}
+    for action in build.get("actions") or []:
+        for param in action.get("parameters") or []:
+            if param.get("name"):
+                parameters[param["name"]] = param.get("value")
+    building = bool(build.get("building"))
+    result = build.get("result")
+    if building:
+        state = "BUILDING"
+    else:
+        state = _STATUS_NORMALIZE.get(result, "QUEUED" if result is None else str(result))
+
+    out = {
+        "success": True,
+        "state": state,
+        "job": job_name,
+        "build_number": build.get("number"),
+        "build_url": build.get("url") or "",
+        "result": result,
+        "building": building,
+        "tag": parameters.get("KIM_NOTIFICATION_TAG") or "",
+        "timestamp": build.get("timestamp"),
+        "duration_ms": build.get("duration"),
+        "params": parameters,
+    }
+    if with_package and not building:
+        out["package_name"] = query_package_name(job_name, build.get("number"), timeout=timeout)
+    return out
+
+
+def query_package_name(job_name, build_number, timeout=15):
+    """
+    从构建日志尾部提取 Package_name=xxx.tar.gz（包名在日志最后几十 KB，避免下载百 MB 全量）。
+
+    Returns:
+        str or None: 包名；未找到/构建无输出时返回 None。
+    """
+    job_enc = urllib.parse.quote(job_name, safe="")
+    base = f"/job/{job_enc}/{build_number}"
+    # Step 1: HEAD progressiveText?start=0 拿 X-Text-Size（带重试应对 DNS 抖动）
+    url = f"{PUBLIC_SERVER_JENKINS_URL}{base}/logText/progressiveText?start=0"
+    text_size = 0
+    for _ in range(3):
+        try:
+            request = urllib.request.Request(url, method="HEAD")
+            request.add_header("Authorization", _basic_auth_header())
+            response = _NO_PROXY_OPENER.open(request, timeout=timeout)
+            text_size = int(response.headers.get("X-Text-Size") or 0)
+            response.close()
+            break
+        except Exception:  # noqa: BLE001 - 日志读不到不应中断状态查询
+            continue
+    if not text_size:
+        return None
+
+    # Step 2: 从尾部回退 128KB（日志中的包名在末尾几行）
+    start = max(0, text_size - 131072)
+    status, tail = _api_get(f"{base}/logText/progressiveText?start={start}", timeout)
+    if status != 200:
+        return None
+    matches = re.findall(r"Package_name=(\S+\.tar\.gz)", tail)
+    if matches:
+        return matches[-1]
+    matches = re.findall(r"包名[，,]\s*复制到后续海豹流程中使用[：:]\s*(\S+\.tar\.gz)", tail)
+    return matches[-1] if matches else None
+
+
+def query_status(job_name, build_number=None, tag=None, queue_id=None,
+                 with_package=False, timeout=15):
+    """
+    查询 Jenkins 任务状态。四种入口优先级：build_number > tag > queue_id > lastBuild。
+
+    Args:
+        with_package: 构建已完成时额外读取尾部日志提取 package_name（供下游海豹使用）。
+
+    Returns:
+        dict: success / state / job / build_number / build_url / result / building / tag / ...
+              success 表示「查询本身成功」，构建成功与否看 state。
+    """
+    if not job_name:
+        return {"success": False, "error": "查询状态必须指定 --job 或 --branch"}
+    job_enc = urllib.parse.quote(job_name, safe="")
+    job_base = f"/job/{job_enc}"
+
+    # 精确构建号直查
+    if build_number not in (None, ""):
+        tree = "number,url,result,building,duration,timestamp,actions[parameters[name,value]]"
+        path = f"{job_base}/{build_number}/api/json?tree={urllib.parse.quote(tree, safe='')}"
+        data, status, err = _api_get_json(path, timeout)
+        if data is None:
+            return {"success": False, "state": "NOT_FOUND", "job": job_name,
+                    "build_number": build_number, "error": f"HTTP {status}: {err}"}
+        return _extract_build(data, job_name, with_package=with_package, timeout=timeout)
+
+    # 按 KIM_NOTIFICATION_TAG 反查（遍历近期构建，取匹配的最大构建号）
+    if tag:
+        tree = "builds[number,url,result,building,duration,timestamp,actions[parameters[name,value]]]"
+        path = f"{job_base}/api/json?tree={urllib.parse.quote(tree, safe='')}"
+        data, status, err = _api_get_json(path, timeout)
+        if data is None:
+            return {"success": False, "state": "NOT_FOUND", "job": job_name,
+                    "tag": tag, "error": f"HTTP {status}: {err}"}
+        matched = None
+        for build in data.get("builds") or []:
+            params = {}
+            for action in build.get("actions") or []:
+                for param in action.get("parameters") or []:
+                    if param.get("name"):
+                        params[param["name"]] = param.get("value")
+            if (params.get("KIM_NOTIFICATION_TAG") or "") == tag:
+                if matched is None or (build.get("number") or 0) > (matched.get("number") or 0):
+                    matched = build
+        if matched is None:
+            return {"success": False, "state": "NOT_FOUND", "job": job_name,
+                    "tag": tag, "error": f"未找到 tag={tag!r} 对应的构建"}
+        return _extract_build(matched, job_name, with_package=with_package, timeout=timeout)
+
+    # 按 queue id 查：先拿 executable，再转 build number
+    if queue_id not in (None, ""):
+        tree = "id,cancelled,why,executable[number,url]"
+        path = f"/queue/item/{queue_id}/api/json?tree={urllib.parse.quote(tree, safe='')}"
+        data, status, err = _api_get_json(path, timeout)
+        if status == 404 or data is None:
+            return {"success": False, "state": "QUEUE_EXPIRED", "job": job_name,
+                    "queue_id": queue_id,
+                    "error": f"queue item 已过期或不存在（HTTP {status}），请用 --build 或 --tag 查询"}
+        executable = data.get("executable")
+        if not executable:
+            return {"success": True, "state": "QUEUED", "job": job_name,
+                    "queue_id": queue_id, "why": data.get("why", "")}
+        return query_status(job_name, build_number=executable.get("number"),
+                            with_package=with_package, timeout=timeout)
+
+    # 默认：lastBuild
+    tree = "lastBuild[number,url,result,building,duration,timestamp,actions[parameters[name,value]]]"
+    path = f"{job_base}/api/json?tree={urllib.parse.quote(tree, safe='')}"
+    data, status, err = _api_get_json(path, timeout)
+    if data is None:
+        return {"success": False, "state": "NOT_FOUND", "job": job_name,
+                "error": f"HTTP {status}: {err}"}
+    last = data.get("lastBuild")
+    if not last:
+        return {"success": False, "state": "NOT_FOUND", "job": job_name,
+                "error": "该 Job 尚无构建记录"}
+    return _extract_build(last, job_name, with_package=with_package, timeout=timeout)
+
+
 def trigger(req, timeout=15):
     """
     真正发起 Jenkins buildWithParameters。
@@ -261,10 +463,22 @@ def trigger(req, timeout=15):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="触发 C7 Jenkins 打包/内部部署 Job")
+    parser = argparse.ArgumentParser(description="触发或查询 C7 Jenkins 打包/内部部署 Job")
     parser.add_argument(
-        "--branch", required=True, choices=sorted(PUBLIC_SERVER_PACK_JOB),
-        help="分支：mainline(主干) / preonline / online",
+        "--branch", choices=sorted(PUBLIC_SERVER_PACK_JOB),
+        help="分支：mainline(主干) / preonline / online；--status 时用于反推 Job 名（可省略，改用 --job）",
+    )
+    parser.add_argument(
+        "--status", action="store_true",
+        help="查询模式：不触发构建，只查询状态（配合 --build / --tag / --queue-id / --job / --branch）",
+    )
+    parser.add_argument("--job", default=None, help="[仅 --status] 直接指定 Job 名（优先于 --branch 推导）")
+    parser.add_argument("--build", default=None, help="[仅 --status] 按构建号查询")
+    parser.add_argument("--tag", default=None, help="[仅 --status] 按 KIM_NOTIFICATION_TAG 反查")
+    parser.add_argument("--queue-id", default=None, help="[仅 --status] 按 queue item id 查询")
+    parser.add_argument(
+        "--with-package", action="store_true",
+        help="[仅 --status] 构建已完成时，额外从日志尾部提取 package_name（供下游海豹 source_file 使用）",
     )
     parser.add_argument("--version", default=None, help="ChangelistID 版本号，如 2333201")
     parser.add_argument(
@@ -305,6 +519,48 @@ def main(argv=None):
     )
     parser.add_argument("--json", action="store_true", help="以 JSON 输出结果")
     args = parser.parse_args(argv)
+
+    # ── 查询模式 ──────────────────────────────────────────────────────────
+    if args.status:
+        if args.local or args.version or args.latest or args.trigger_seal or args.server:
+            print("[FAIL] --status 查询模式不接受 --local/--version/--latest/--trigger-seal/--server", file=sys.stderr)
+            return 2
+        if args.job:
+            job_name = args.job
+        elif args.branch:
+            job_name = PUBLIC_SERVER_PACK_JOB[args.branch]
+        else:
+            print("[FAIL] --status 需要 --job 或 --branch 指定目标 Job", file=sys.stderr)
+            return 2
+        result = query_status(
+            job_name,
+            build_number=args.build,
+            tag=args.tag,
+            queue_id=args.queue_id,
+            with_package=args.with_package,
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            if result["success"]:
+                state = result["state"]
+                icon = {"SUCCESS": "[OK]", "FAILURE": "[FAIL]", "BUILDING": "[RUN]"}.get(state, "[--]")
+                print(f"{icon} 状态: {state}  Job: {result['job']}  Build: {result.get('build_number')}")
+                print(f"  构建页  : {result.get('build_url') or '(无)'}")
+                print(f"  结果值  : {result.get('result')}  building={result.get('building')}")
+                if result.get("tag"):
+                    print(f"  TAG     : {result['tag']}")
+                if result.get("duration_ms") is not None:
+                    print(f"  耗时     : {result['duration_ms']} ms")
+                if result.get("package_name"):
+                    print(f"  包名     : {result['package_name']}")
+            else:
+                print(f"[FAIL] 查询失败：{result.get('error')}（state={result.get('state')}）")
+        return 0 if result["success"] else 1
+
+    if not args.branch:
+        print("[FAIL] 缺少 --branch（mainline / preonline / online）", file=sys.stderr)
+        return 2
 
     try:
         if args.local:
