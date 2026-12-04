@@ -123,6 +123,7 @@
         "zone_id": 144,
         "server_id": 50007,
         "tree_id": 81392,
+        "seal_env": "test",
         "isCrossServer": false
     },
     "c7_ai_training": {
