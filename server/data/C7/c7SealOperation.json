@@ -240,12 +240,12 @@
         "args_def": []
     },
     "ClearDbProd": {
-        "label": "【正式环境】清档(mongodb/redis)",
+        "label": "【正式环境】清档(mongodb/redis/common_redis)",
         "seal_env": "prod",
         "template_id": 916,
         "source": "",
         "args": "cleardata",
-        "description": "正式环境：清档 mongodb 和 redis 数据",
+        "description": "正式环境：清档 mongodb、redis 和 common_redis 数据",
         "args_def": [
             {
                 "key": "bak_type",
@@ -254,7 +254,8 @@
                 "required": true,
                 "options": [
                     {"label": "mongodb", "value": "mongodb"},
-                    {"label": "redis", "value": "redis"}
+                    {"label": "redis", "value": "redis"},
+                    {"label": "common_redis", "value": "common_redis"}
                 ]
             }
         ]
